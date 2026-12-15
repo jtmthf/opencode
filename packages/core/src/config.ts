@@ -14,6 +14,7 @@ import { Bus } from "./bus.js"
 import { Watcher } from "./filesystem/watcher.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
+import { Environment } from "./environment/index.js"
 import { Location } from "./location.js"
 import { AbsolutePath } from "./schema.js"
 import { ConfigVariable } from "./config/variable.js"
@@ -146,6 +147,7 @@ export const layer = (options?: Options) =>
     Service,
     Effect.gen(function* () {
       const fs = yield* FSUtil.Service
+      const project = yield* ConfigDiscovery.files
       const location = yield* Location.Service
       const watcher = yield* Watcher.Service
       const bus = yield* Bus.Service
@@ -157,7 +159,7 @@ export const layer = (options?: Options) =>
       const overrides = yield* FlagResolve.Overrides
       const integrations = new Map<string, ConfigIntegration.Document>()
       // Integrations set their documents from outside this layer, so their reloads run with its services.
-      const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
+      const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service | Environment.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
@@ -581,8 +583,8 @@ export const layer = (options?: Options) =>
         }),
         compatibility: () =>
           Effect.all({
-            claude: Effect.filter(sources.claude, fs.isDir),
-            agents: Effect.filter(sources.agents, fs.isDir),
+            claude: Effect.filter(sources.claude, project.isDir),
+            agents: Effect.filter(sources.agents, project.isDir),
           }),
         changes: () => Stream.fromPubSub(updates),
         update,
@@ -626,6 +628,7 @@ export function configured(options?: Options) {
       FSUtil.node,
       Global.node,
       Location.node,
+      Environment.node,
       Credential.node,
       WellKnown.node,
       AppProcess.node,

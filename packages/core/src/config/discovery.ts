@@ -4,6 +4,7 @@ import path from "path"
 import { Effect } from "effect"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
+import { Environment } from "../environment/index.js"
 import { Location } from "../location.js"
 import { Project } from "../project.js"
 import { AbsolutePath } from "../schema.js"
@@ -68,6 +69,138 @@ export function stripPreferenceMetadata(json: string) {
 /** Windows Group Policy key whose `Config` string value holds managed config; only administrators can write HKLM. */
 export const registryKey = "HKLM\\SOFTWARE\\Policies\\opencode"
 
+/** What project discovery reads: a file's text, a directory's entries and a path's type, following symlinks. */
+export interface Files {
+  readonly resolve: (target: string) => Effect.Effect<string>
+  readonly type: (target: string) => Effect.Effect<Environment.FileType | undefined>
+  readonly isDir: (target: string) => Effect.Effect<boolean>
+  readonly isFile: (target: string) => Effect.Effect<boolean>
+  /** The canonical path of an existing file or directory, or undefined when there is none. */
+  readonly realPath: (target: string) => Effect.Effect<string | undefined>
+  readonly list: (target: string) => Effect.Effect<readonly Environment.DirEntry[] | undefined>
+  readonly readDirectory: (target: string) => Effect.Effect<readonly string[] | undefined>
+  readonly readText: (target: string) => Effect.Effect<string | undefined>
+  readonly up: (options: { readonly targets: readonly string[]; readonly start: string }) => Effect.Effect<string[]>
+}
+
+const fileTypes = { File: "file", Directory: "directory", SymbolicLink: "symlink" } as const
+
+const hostFiles = (fs: FSUtil.Interface): Files => {
+  const type = (target: string) =>
+    fs.stat(target).pipe(
+      Effect.map(
+        (info): Environment.FileType =>
+          info.type in fileTypes ? fileTypes[info.type as keyof typeof fileTypes] : "other",
+      ),
+      Effect.orElseSucceed(() => undefined),
+    )
+  return {
+    resolve: fs.resolve,
+    type,
+    isDir: fs.isDir,
+    isFile: fs.isFile,
+    realPath: (target) => fs.realPath(target).pipe(Effect.orElseSucceed(() => undefined)),
+    list: (target) =>
+      fs.readDirectoryEntries(target).pipe(
+        Effect.map((entries) =>
+          entries.map(
+            (entry): Environment.DirEntry => ({
+              name: entry.name,
+              type: entry.type in fileTypes ? fileTypes[entry.type as keyof typeof fileTypes] : "other",
+            }),
+          ),
+        ),
+        Effect.orElseSucceed(() => undefined),
+      ),
+    readDirectory: (target) => fs.readDirectory(target).pipe(Effect.orElseSucceed(() => undefined)),
+    readText: (target) => fs.readFileStringSafe(target).pipe(Effect.orElseSucceed(() => undefined)),
+    up: (options) =>
+      fs.up({ targets: [...options.targets], start: options.start }).pipe(Effect.orElseSucceed(() => [])),
+  }
+}
+
+const environmentFiles = (environment: Environment.Interface): Files => {
+  const rules = environment.path
+  const type = (target: string) =>
+    Environment.typeFollowing(environment.files, target).pipe(Effect.orElseSucceed(() => undefined))
+  const up = Effect.fn("ConfigDiscovery.up")(function* (options: {
+    readonly targets: readonly string[]
+    readonly start: string
+  }) {
+    const found: string[] = []
+    let current = rules.resolve(options.start)
+    while (true) {
+      for (const target of options.targets) {
+        const candidate = rules.join(current, target)
+        if ((yield* type(candidate)) !== undefined) found.push(candidate)
+      }
+      const parent = rules.dirname(current)
+      if (parent === current) return found
+      current = parent
+    }
+  })
+  return {
+    resolve: (target) => Effect.succeed(rules.resolve(target)),
+    type,
+    isDir: (target) => type(target).pipe(Effect.map((found) => found === "directory")),
+    isFile: (target) => type(target).pipe(Effect.map((found) => found === "file")),
+    realPath: (target) =>
+      type(target).pipe(Effect.map((found) => (found === undefined ? undefined : rules.resolve(target)))),
+    list: (target) => environment.files.list(target).pipe(Effect.orElseSucceed(() => undefined)),
+    readDirectory: (target) =>
+      environment.files.list(target).pipe(
+        Effect.map((entries) => entries.map((entry) => entry.name)),
+        Effect.orElseSucceed(() => undefined),
+      ),
+    readText: (target) =>
+      environment.files.read(target).pipe(
+        Effect.map((file) => new TextDecoder().decode(file.bytes)),
+        Effect.orElseSucceed(() => undefined),
+      ),
+    up,
+  }
+}
+
+/**
+ * The files project discovery reads. On a local Location they are the host's. On a remote one, the project lives
+ * in the Location's environment, while the server's own directories (global config, data, cache and state,
+ * `~/.claude`, `~/.agents` and the system config) stay on the host, so each path is read where it lives.
+ */
+export const files = Effect.gen(function* () {
+  const fs = yield* FSUtil.Service
+  const environment = yield* Environment.Service
+  const host = hostFiles(fs)
+  if (environment.local || !environment.available) return host
+  const global = yield* Global.Service
+  const roots = [
+    global.config,
+    global.data,
+    global.cache,
+    global.state,
+    path.join(global.home, ".claude"),
+    path.join(global.home, ".agents"),
+    systemDirectory(),
+  ]
+  const hostRoots = [...roots, ...(yield* Effect.forEach(roots, fs.resolve))]
+  const remote = environmentFiles(environment)
+  const onHost = (target: string) => hostRoots.some((root) => FSUtil.contains(root, path.resolve(target)))
+  const pick =
+    <A>(read: (files: Files) => (target: string) => A) =>
+    (target: string) =>
+      read(onHost(target) ? host : remote)(target)
+  return {
+    resolve: pick((files) => files.resolve),
+    type: pick((files) => files.type),
+    isDir: pick((files) => files.isDir),
+    isFile: pick((files) => files.isFile),
+    realPath: pick((files) => files.realPath),
+    list: pick((files) => files.list),
+    readDirectory: pick((files) => files.readDirectory),
+    readText: pick((files) => files.readText),
+    up: (options) => (onHost(options.start) ? host : remote).up(options),
+  } satisfies Files
+})
+
 /** The project's personal config dir under the global config dir, layered above the repo's own `.opencode` dirs. */
 export const overlay = Effect.fn("ConfigDiscovery.overlay")(function* (options?: Options) {
   const fs = yield* FSUtil.Service
@@ -80,6 +213,7 @@ export const overlay = Effect.fn("ConfigDiscovery.overlay")(function* (options?:
 
 export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options?: Options) {
   const fs = yield* FSUtil.Service
+  const project = yield* files
   const global = yield* Global.Service
   const location = yield* Location.Service
   const system = (() => {
@@ -96,7 +230,7 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
     (item) => fs.resolve(item),
     { concurrency: "unbounded" },
   )
-  const current = yield* fs.resolve(location.directory)
+  const current = yield* project.resolve(location.directory)
   // The global config dir is also the server's base configuration location, so it reads its own nested
   // project entries but never its ancestors'.
   const directories =
@@ -104,20 +238,19 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
       ? []
       : globalRoots.slice(0, configDirectories.length).includes(current)
         ? [location.directory]
-        : yield* fs.up({ targets: ["."], start: location.directory }).pipe(Effect.orDie)
+        : yield* project.up({ targets: ["."], start: location.directory })
   const candidates = [".claude", ".agents", ".opencode", ...names.toReversed()]
   const discovered = yield* Effect.forEach(
     directories,
     (directory) =>
       Effect.gen(function* () {
         // Resolve the parent too: missing children must honor symlinked global roots.
-        const parent = directory === location.directory ? current : yield* fs.resolve(directory)
+        const parent = directory === location.directory ? current : yield* project.resolve(directory)
         // One directory listing skips realpath and stat on absent candidates; sandboxes that deny
         // listing an ancestor fall back to probing each candidate directly.
-        const entries = yield* fs.readDirectory(parent).pipe(
-          Effect.map((list) => new Set(list.map((entry) => entry.toLowerCase()))),
-          Effect.orElseSucceed(() => undefined),
-        )
+        const entries = yield* project
+          .readDirectory(parent)
+          .pipe(Effect.map((list) => list && new Set(list.map((entry) => entry.toLowerCase()))))
         return yield* Effect.forEach(
           candidates,
           (name) => {
@@ -125,7 +258,7 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
             if (entries && !entries.has(name.toLowerCase())) {
               return Effect.succeed({ item, resolved: path.resolve(parent, name), missing: true })
             }
-            return fs
+            return project
               .resolve(path.join(parent, name))
               .pipe(Effect.map((resolved) => ({ item, resolved, missing: false })))
           },
@@ -171,7 +304,7 @@ export const discover = Effect.fn("ConfigDiscovery.discover")(function* (options
       (entry) =>
         entry.missing
           ? Effect.succeed({ path: entry.item, present: false })
-          : fs.isDir(entry.item).pipe(Effect.map((present) => ({ path: entry.item, present }))),
+          : project.isDir(entry.item).pipe(Effect.map((present) => ({ path: entry.item, present }))),
       { concurrency: "unbounded" },
     ),
     claude:

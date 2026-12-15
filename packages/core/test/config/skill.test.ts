@@ -14,6 +14,7 @@ import { Credential } from "@opencode/core/credential"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Environment } from "@opencode/core/environment/index"
 import { Location } from "@opencode/core/location"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Skill } from "@opencode/core/skill"
@@ -25,11 +26,16 @@ import { tmpdir } from "../fixture/tmpdir"
 import { location } from "../fixture/location"
 import { testEffect } from "../lib/effect"
 import { host } from "../plugin/host"
+import { hostEnvironmentLayer } from "../fixture/environment"
 
 const emptyDiscovery = SkillDiscovery.Service.of({ pull: () => Effect.succeed([]) })
 const watcherLayer = Watcher.testLayer
 const it = testEffect(
-  Layer.merge(AppNodeBuilder.build(LayerNode.group([Skill.node, Bus.node, FSUtil.node])), watcherLayer),
+  Layer.mergeAll(
+    AppNodeBuilder.build(LayerNode.group([Skill.node, Bus.node, FSUtil.node])),
+    watcherLayer,
+    hostEnvironmentLayer,
+  ),
 )
 const decode = Schema.decodeUnknownSync(Info)
 
@@ -64,6 +70,7 @@ const startEntries = Effect.fnUntraced(function* (
   })
   yield* ConfigSkillPlugin.CompatibilityPlugin.effect(pluginHost).pipe(
     Effect.provide(Config.testLayer(entries, compatibility)),
+    Effect.provideService(Global.Service, Global.Service.of({ ...Global.make(), home })),
   )
   yield* ConfigSkillPlugin.Plugin.effect(pluginHost).pipe(
     Effect.provide(Config.testLayer(entries, compatibility)),
@@ -87,7 +94,11 @@ const start = (skills: string[], directory: string, discovery = emptyDiscovery) 
     discovery,
   )
 
-const discover = (directory: string, global: string) =>
+const discover = (
+  directory: string,
+  global: string,
+  environment: Layer.Layer<Environment.Service> = hostEnvironmentLayer,
+) =>
   Effect.gen(function* () {
     const config = yield* Config.Service
     return { entries: yield* config.entries(), compatibility: yield* config.compatibility!() }
@@ -98,6 +109,7 @@ const discover = (directory: string, global: string) =>
           Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(directory) }))),
         ),
         Global.node.replace(Global.layerWith({ config: global, home: path.join(global, "home") })),
+        Environment.node.replace(environment),
         Credential.node.replace(emptyCredentialNode),
         WellKnown.node.replace(emptyWellknownNode),
         Watcher.node.replace(Watcher.testLayer),
@@ -279,6 +291,50 @@ describe("ConfigSkillPlugin.Plugin", () => {
 
           expect(review?.description).toBe("Worktree")
           expect(review?.path).toBe(AbsolutePath.make(path.join(worktreeSkills, "review", "SKILL.md")))
+        }),
+      ),
+    ),
+  )
+
+  it.live("finds a remote location's project skills through its environment, beside the host's own", () =>
+    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          const global = path.join(tmp.path, "global")
+          const home = path.join(global, "home")
+          const project = "/remote/repo"
+          const remote = Environment.make(Environment.ID.make("remote"), Environment.makeMemoryDriver(), {
+            path: path.posix,
+          })
+          const skill = (name: string) =>
+            new TextEncoder().encode(`---\nname: ${name}\ndescription: ${name}\n---\n# ${name}`)
+          for (const [folder, name] of [
+            [".agents/skills", "deploy"],
+            [".claude/skills", "review"],
+            [".opencode/skills", "lint"],
+          ] as const)
+            yield* remote.files.write(path.posix.join(project, folder, name, "SKILL.md"), skill(name))
+          yield* Effect.promise(async () => {
+            await fs.mkdir(path.join(home, ".agents", "skills", "personal"), { recursive: true })
+            await write(path.join(home, ".agents", "skills"), "personal", "personal")
+          })
+
+          const discovered = yield* discover(project, global, Layer.succeed(Environment.Service, remote))
+          const service = yield* startEntries(
+            discovered.entries,
+            project,
+            home,
+            emptyDiscovery,
+            discovered.compatibility,
+          ).pipe(Effect.provideService(Environment.Service, remote))
+          const skills = yield* service.list()
+
+          expect(skills.map((item) => item.id).toSorted()).toEqual(
+            ["deploy", "lint", "personal", "review"].map((id) => Skill.ID.make(id)),
+          )
+          expect(skills.find((item) => item.id === "deploy")?.path).toBe(
+            AbsolutePath.make(path.posix.join(project, ".agents/skills/deploy/SKILL.md")),
+          )
         }),
       ),
     ),
@@ -602,6 +658,7 @@ describe("ConfigSkillPlugin.Plugin", () => {
               agents: [],
             }),
           ),
+          Effect.provideService(Global.Service, Global.Service.of(Global.make())),
         ),
       ),
     ),

@@ -11,6 +11,7 @@ import { Global } from "@opencode/util/global"
 import { location } from "../fixture/location"
 import { tmpdir } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
+import { hostEnvironmentLayer } from "../fixture/environment"
 
 const it = testEffect(Layer.empty)
 
@@ -37,6 +38,7 @@ function discoverWith(
     Effect.provide(
       Layer.mergeAll(
         fsLayer,
+        hostEnvironmentLayer,
         Global.layerWith({ config: globalDir, home: path.join(globalDir, "home") }),
         Layer.succeed(
           Location.Service,

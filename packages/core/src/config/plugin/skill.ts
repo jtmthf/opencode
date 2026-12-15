@@ -13,6 +13,7 @@ import { Location } from "../../location.js"
 import { AbsolutePath } from "../../schema.js"
 import { Skill } from "../../skill.js"
 import { SkillDiscovery } from "../../skill/discovery.js"
+import { ConfigDiscovery } from "../discovery.js"
 import { SkillFile } from "./skill-file.js"
 import { SkillScan } from "./skill-scan.js"
 
@@ -73,7 +74,7 @@ export const Plugin = define({
   effect: Effect.fn(function* (ctx) {
     const config = yield* Config.Service
     const discovery = yield* SkillDiscovery.Service
-    const fs = yield* FSUtil.Service
+    const fs = yield* ConfigDiscovery.files
     const global = yield* Global.Service
     const location = yield* Location.Service
     const loaded: { sources: Source[]; skills: Skill.Info[]; complete: boolean } = {
@@ -93,7 +94,7 @@ export const Plugin = define({
       "ConfigSkillPlugin.watchDirectory",
     )(function* (directory: string) {
       const target = path.resolve(directory)
-      const resolved = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => undefined))
+      const resolved = yield* fs.realPath(directory)
       if (resolved) {
         yield* sources.watch(resolved, "directory")
         if (resolved !== target) yield* sources.watch(target, "file")
@@ -101,12 +102,7 @@ export const Plugin = define({
       }
       const missing = yield* firstMissing(target)
       if (missing) yield* sources.watch(missing, "file")
-      if (
-        yield* fs.realPath(directory).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        )
-      ) {
+      if ((yield* fs.realPath(directory)) !== undefined) {
         if (missing) yield* sources.forget("file", missing)
         return yield* watchDirectory(directory)
       }
@@ -159,9 +155,9 @@ export const Plugin = define({
       const skills: Skill.Info[] = []
       for (const directory of directories) {
         for (const filepath of yield* SkillScan.scan(directory)) {
-          const resolved = yield* fs.realPath(filepath).pipe(Effect.orElseSucceed(() => filepath))
+          const resolved = (yield* fs.realPath(filepath)) ?? filepath
           if (!roots.some((root) => FSUtil.contains(root, resolved))) yield* sources.watch(resolved, "file")
-          const content = yield* fs.readFileStringSafe(filepath).pipe(Effect.orElseSucceed(() => undefined))
+          const content = yield* fs.readText(filepath)
           if (!content) continue
           const parsed = SkillFile.parse(directory, filepath, content)
           if (parsed._tag === "Skipped") {
@@ -234,7 +230,7 @@ export const CompatibilityPlugin = define({
   id: "opencode.config.compatibility",
   effect: Effect.fn(function* (ctx) {
     const config = yield* Config.Service
-    const fs = yield* FSUtil.Service
+    const fs = yield* ConfigDiscovery.files
     const sources = yield* sourceWatches()
     const skills: Skill.Info[] = []
     const compatibility = () =>
@@ -247,11 +243,11 @@ export const CompatibilityPlugin = define({
         const directories = [...roots.claude, ...roots.agents].map((root) => path.join(root, "skills"))
         const loaded = new Map<Skill.ID, Skill.Info>()
         for (const directory of directories) {
-          const resolved = yield* fs.realPath(directory).pipe(Effect.orElseSucceed(() => undefined))
+          const resolved = yield* fs.realPath(directory)
           if (!resolved) continue
           yield* sources.watch(resolved, "directory")
           for (const filepath of yield* SkillScan.scan(resolved)) {
-            const content = yield* fs.readFileStringSafe(filepath).pipe(Effect.orElseSucceed(() => undefined))
+            const content = yield* fs.readText(filepath)
             if (!content) continue
             const parsed = SkillFile.parse(resolved, filepath, content)
             if (parsed._tag === "Parsed") loaded.set(parsed.skill.id, parsed.skill)
